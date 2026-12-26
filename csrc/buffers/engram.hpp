@@ -11,6 +11,8 @@
 #include <deep_ep/layout/engram/workspace.hpp>
 
 #include "base.hpp"
+#include "engram_tiered.hpp"
+#include <mutex>
 #include "../comm/api.hpp"
 #include "../utils/tensor.hpp"
 #include "../kernels/engram/engram.hpp"
@@ -18,6 +20,14 @@
 namespace deep_ep {
 
 class EngramBuffer: public BufferBase {
+    std::unique_ptr<TieredEngram> tiered;
+    mutable std::mutex tiered_mutex;
+
+    auto exclusive_tiered() const {
+        std::unique_lock lock(tiered_mutex, std::try_to_lock);
+        EP_HOST_ASSERT(lock.owns_lock());
+        return lock;
+    }
     std::vector<int> num_engram_entries_per_layer;
     int engram_hidden = 0;
     int engram_elem_size = 0;
@@ -48,18 +58,66 @@ public:
     }
 
     void destroy() override {
+        auto lock = exclusive_tiered();
         EP_HOST_ASSERT(not destroyed);
+        if (tiered)
+            ACL_CHECK(aclrtSynchronizeDevice());
         comm::barrier(*context, true);
+        if (tiered)
+            tiered->close();
+        tiered.reset();
         context->finalize();
         context = nullptr;
         destroyed = true;
+    }
+
+    void probe_tiered(int fd) {
+        auto lock = exclusive_tiered();
+        EP_HOST_ASSERT(not destroyed and not tiered and num_engram_entries_per_layer.empty());
+        TieredEngram probe(*context, {1}, {0}, 128, 1, 1, 2);
+        probe.probe(fd);
+    }
+
+    void set_tiered_config(const std::vector<int>& rows, const std::vector<int>& hot,
+                           int width, int max_tokens, int entries, int packs, const std::vector<int>& logical) {
+        auto lock = exclusive_tiered();
+        EP_HOST_ASSERT(not destroyed and not tiered and num_engram_entries_per_layer.empty());
+        tiered = std::make_unique<TieredEngram>(*context, rows, hot, width, max_tokens, entries, packs, logical);
+    }
+
+    void write_tiered(int fd, const std::vector<torch::Tensor>& data, const std::vector<torch::Tensor>& sf) {
+        auto lock = exclusive_tiered();
+        EP_HOST_ASSERT(not destroyed and tiered);
+        tiered->write(fd, data, sf);
+    }
+
+    auto register_tiered(const std::vector<torch::Tensor>& tags) {
+        auto lock = exclusive_tiered();
+        EP_HOST_ASSERT(not destroyed and tiered);
+        return tiered->attach(tags);
+    }
+
+    // Local rollback only, before the first fetch. A peer may have failed registration.
+    void abort_tiered_init() {
+        auto lock = exclusive_tiered();
+        EP_HOST_ASSERT(not destroyed);
+        if (tiered)
+            tiered->abort_init();
+        tiered.reset();
+    }
+
+    auto fetch_tiered_layer(const torch::Tensor& indices, int layer, bool column_major) const {
+        auto lock = exclusive_tiered();
+        EP_HOST_ASSERT(not destroyed and tiered);
+        return tiered->fetch(indices, layer, column_major);
     }
 
     void set_config(const std::vector<int>& num_entries_per_layer,
                     const int& hidden, const int& elem_size,
                     const int& num_max_tokens, const int& num_entries_per_token,
                     const int& num_sf_packs) {
-        EP_HOST_ASSERT(not destroyed);
+        auto lock = exclusive_tiered();
+        EP_HOST_ASSERT(not destroyed and not tiered);
         comm::barrier(*context);
 
         EP_HOST_ASSERT(num_max_tokens > 0 and num_entries_per_token > 0 and hidden > 0 and num_sf_packs >= 0);
@@ -107,7 +165,7 @@ public:
 
     void write(const std::vector<torch::Tensor>& storages,
                const std::optional<std::vector<torch::Tensor>>& sfs) {
-        EP_HOST_ASSERT(not destroyed);
+        EP_HOST_ASSERT(not destroyed and not tiered);
         comm::barrier(*context);
         // ensure data is ready
         ACL_CHECK(aclrtSynchronizeDevice());
@@ -162,7 +220,7 @@ public:
     std::vector<std::function<pybind11::object()>>
     fetch(const torch::Tensor& indices, const int& num_qps,
           const bool& use_tma_aligned_col_major_sf) const {
-        EP_HOST_ASSERT(not destroyed and num_qps == 0);
+        EP_HOST_ASSERT(not destroyed and not tiered and num_qps == 0);
         EP_HOST_ASSERT(indices.dim() == 3);
         const auto use_fp8 = num_engram_sf_packs > 0;
         const auto fetched_dtype = use_fp8 ? torch::kFloat8_e4m3fn : torch::kBFloat16;

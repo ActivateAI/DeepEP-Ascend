@@ -35,6 +35,9 @@ def get_package_version():
     else:
         public_version = '0.1.0'
 
+    if build_id := os.getenv('DEEP_EP_ENGRAM_BUILD_ID'):
+        return f'{public_version}+engram.{build_id}'
+
     # noinspection PyBroadException
     try:
         status_output = subprocess.check_output(['git', 'status', '--porcelain']).decode('ascii').strip()
@@ -110,10 +113,15 @@ if __name__ == '__main__':
         '-Wno-attributes',
     ]
 
+    if build_id := os.getenv('DEEP_EP_ENGRAM_BUILD_ID'):
+        if not re.fullmatch(r'[a-f0-9]{16}', build_id):
+            raise ValueError('Invalid Engram build ID')
+        cxx_flags.append(f'-DDEEP_EP_BUILD_ID=engram_{build_id}')
     include_dirs = [
         f'{current_dir}/csrc',
         f'{current_dir}/deep_ep/include',
         f'{current_dir}/third-party/deep_jit/include',
+        f'{ascend_home}/include',
         f'{ascend_home}/aarch64-linux/include',
         # TODO(HUAWEI): cleanup include paths
         f'{ascend_home}/aarch64-linux/asc',
@@ -128,6 +136,8 @@ if __name__ == '__main__':
     ] + torch_library_paths()
 
     libraries = ['ascendcl', 'hcomm', 'torch_npu', 'topoaddrinfo']
+    if os.getenv('DEEPINFER_BUILD_DT950_MESH') == '1':
+        libraries.extend(['hccl_fwk', 'hccl'])
     extra_link_args = [
         f'-Wl,-rpath,{ascend_home}/lib64',
         '-Wl,-Bsymbolic-functions',
@@ -168,6 +178,7 @@ if __name__ == '__main__':
     # noinspection bad-argument-type
     setuptools.setup(
         name='deep_ep',
+        license_files=['NOTICE.AutoKernel', 'LICENSE.AutoKernel'],
         version=get_package_version(),
         packages=setuptools.find_packages(include=['deep_ep', 'deep_ep.*']),
         # Older setuptools versions do not expand recursive package-data globs.
