@@ -31,6 +31,8 @@ class EngramBuffer(BufferBase):
         All operations run on the current stream.
     """
 
+    tiered_engram_abi_version = getattr(_C, 'tiered_engram_abi_version', 0)
+    tiered_build_id = getattr(_C, 'tiered_build_id', None)
     barrier = comm.barrier
     get_comm_stream = comm.get_comm_stream
     get_physical_domain_size = comm.get_physical_domain_size
@@ -156,3 +158,52 @@ class EngramBuffer(BufferBase):
         if num_qps != 0:
             raise NotImplementedError('Explicit QP counts are not implemented on Ascend')
         return self.runtime.fetch(indices, num_qps, use_tma_aligned_col_major_sf)
+
+    @staticmethod
+    def get_engram_image_size(rows: List[int], ranks: int, hidden: int, num_sf_packs: int) -> int:
+        """Size in bytes of one host image shared by the entire scale-up group."""
+        return _C.get_engram_image_size(rows, ranks, hidden, num_sf_packs)
+
+    @staticmethod
+    def get_tiered_storage_size_hint(group: dist.ProcessGroup, hot: List[int], hidden: int,
+                                     num_max_tokens: int, num_entries_per_token: int,
+                                     dtype: torch.dtype, num_sf_packs: int) -> Tuple[int, int]:
+        """Size the FP8 receive buffer, hot scales and symmetric hot rows, including zero-hot mode."""
+        if dtype != torch.float8_e4m3fn or not hot or min(hot) < 0 or min(num_max_tokens, num_entries_per_token) <= 0:
+            raise ValueError('Expected FP8, non-negative cache sizes and positive fetch dimensions')
+        if hidden <= 0 or hidden % 128 or num_sf_packs != hidden // 64:
+            raise ValueError('Expected two packed UE8M0 scales per int16')
+        alignment = _C.get_num_allocation_alignment()
+        recv = len(hot) * num_max_tokens * num_entries_per_token * hidden
+        return (align(recv + sum(hot) * num_sf_packs * 2, alignment),
+                align(max(1, sum(hot) * hidden), alignment))
+
+    def probe_tiered(self, fd: int) -> None:
+        """Validate one shared file filled with byte 42 before configuring the real tables."""
+        self.runtime.probe_tiered(fd)
+
+    def set_tiered_config(self, rows: List[int], hot: List[int], hidden: int,
+                          num_max_tokens: int, num_entries_per_token: int,
+                          dtype: torch.dtype, num_sf_packs: int, *, valid_rows: Optional[List[int]] = None) -> None:
+        """Configure host-backed FP8 tables. Both row counts are per rank."""
+        self.get_tiered_storage_size_hint(self.group, hot, hidden, num_max_tokens,
+                                          num_entries_per_token, dtype, num_sf_packs)
+        self.runtime.set_tiered_config(rows, hot, hidden, num_max_tokens, num_entries_per_token, num_sf_packs,
+                                       [] if valid_rows is None else valid_rows)
+
+    def write_tiered(self, fd: int, storages: List[torch.Tensor], local_sfs: List[torch.Tensor]) -> None:
+        """Map the caller's new shared file and write local CPU rows. fd may then be closed."""
+        self.runtime.write_tiered(fd, storages, local_sfs)
+
+    def register_tiered(self, hot_tags: List[torch.Tensor]) -> List[torch.Tensor]:
+        """Call after a group write barrier. Synchronize the group again before fetch."""
+        return self.runtime.register_tiered(hot_tags)
+
+    def abort_tiered_init(self) -> None:
+        """Release partial mappings after failed startup, before issuing any fetch."""
+        self.runtime.abort_tiered_init()
+
+    def fetch_tiered_layer(self, indices: torch.Tensor, layer_idx: int,
+                           use_tma_aligned_col_major_sf: bool = True) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Borrow one layer's FP8/SF views until the next fetch for this layer."""
+        return self.runtime.fetch_tiered_layer(indices, layer_idx, use_tma_aligned_col_major_sf)

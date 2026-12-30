@@ -49,9 +49,27 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("send", &PPBuffer::send)
         .def("recv", &PPBuffer::recv);
 
+    m.attr("tiered_engram_abi_version") = 2;
+#ifdef DEEP_EP_BUILD_ID
+#define EP_STRINGIFY_INNER(value) #value
+#define EP_STRINGIFY(value) EP_STRINGIFY_INNER(value)
+    m.attr("tiered_build_id") = EP_STRINGIFY(DEEP_EP_BUILD_ID);
+#else
+    m.attr("tiered_build_id") = "local";
+#endif
+    m.def("get_engram_image_size", [](const std::vector<int>& rows, int ranks, int hidden, int packs) {
+        return EngramImageLayout(rows, ranks, hidden, packs).bytes;
+    });
+
     py::class_<EngramBuffer, BufferBase>(m, "EngramBuffer")
         .def(py::init<int, int, comm::ProcessGroup, int64_t, int64_t, bool, int, bool>())
         .def_readonly("context", &EngramBuffer::context)
+        .def("probe_tiered", &EngramBuffer::probe_tiered)
+        .def("set_tiered_config", &EngramBuffer::set_tiered_config)
+        .def("write_tiered", &EngramBuffer::write_tiered, py::call_guard<py::gil_scoped_release>())
+        .def("register_tiered", &EngramBuffer::register_tiered, py::call_guard<py::gil_scoped_release>())
+        .def("abort_tiered_init", &EngramBuffer::abort_tiered_init, py::call_guard<py::gil_scoped_release>())
+        .def("fetch_tiered_layer", &EngramBuffer::fetch_tiered_layer)
         .def("set_config", &EngramBuffer::set_config)
         .def("get_storage_tensors", &EngramBuffer::get_storage_tensors)
         .def("write", &EngramBuffer::write)
